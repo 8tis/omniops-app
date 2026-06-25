@@ -137,9 +137,12 @@ export default function DispatchPage() {
             },
             cookies: account.authType === "cookie" ? account.cookies : undefined,
           });
+          const successMsg = result.draftOnly
+            ? `草稿已创建（需手动发布）: ${result.url || ""}`
+            : `发布成功: ${result.url || result.itemId || result.bvid || result.dynamicId || result.noteId || result.postId || ""}`;
           updateSchedule(scheduleId, {
             status: "completed",
-            result: `发布成功: ${result.url || result.itemId || result.bvid || result.dynamicId || result.noteId || result.postId || ""}`,
+            result: successMsg,
           });
         } else {
           // Use RPA via backend
@@ -211,9 +214,12 @@ export default function DispatchPage() {
           },
           cookies: account.authType === "cookie" ? account.cookies : undefined,
         });
+        const reSuccessMsg = result.draftOnly
+          ? `草稿已重新创建（需手动发布）: ${result.url || ""}`
+          : `重新发布成功: ${result.url || result.itemId || result.bvid || result.dynamicId || result.noteId || result.postId || ""}`;
         updateSchedule(scheduleId, {
           status: "completed",
-          result: `重新发布成功: ${result.url || result.itemId || result.bvid || result.dynamicId || result.noteId || result.postId || ""}`,
+          result: reSuccessMsg,
         });
       } else {
         const result = await publishViaRPA({

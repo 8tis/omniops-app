@@ -3,6 +3,19 @@ import { NextRequest, NextResponse } from "next/server";
 export const runtime = "nodejs";
 export const dynamic = "force-dynamic";
 
+/** Fetch with timeout (default 30s) */
+async function fetchWithTimeout(url: string, init?: RequestInit & { timeout?: number }) {
+  const { timeout = 30000, ...rest } = init || {};
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), timeout);
+  try {
+    const res = await fetch(url, { ...rest, signal: controller.signal });
+    return res;
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
 // ─── WeChat Official Account API ──────────────────────────────────
 class WeChatAPI {
   private baseUrl = "https://api.weixin.qq.com/cgi-bin";
@@ -20,8 +33,9 @@ class WeChatAPI {
     if (this.accessToken && Date.now() < this.expiresAt) {
       return this.accessToken;
     }
-    const res = await fetch(
-      `${this.baseUrl}/token?grant_type=client_credential&appid=${this.appId}&secret=${this.appSecret}`
+    const res = await fetchWithTimeout(
+      `${this.baseUrl}/token?grant_type=client_credential&appid=${this.appId}&secret=${this.appSecret}`,
+      { timeout: 30000 }
     );
     const data = await res.json();
     if (data.access_token) {
@@ -39,35 +53,83 @@ class WeChatAPI {
     cover?: string
   ): Promise<{ mediaId: string }> {
     const token = await this.getAccessToken();
-    const body = {
-      articles: [
-        {
-          title,
-          content: this.htmlContent(content),
-          thumb_media_id: cover || "",
-          author: "OmniOps",
-          digest: content.replace(/<[^>]+>/g, "").substring(0, 100),
-          show_cover_pic: 1,
-          need_open_comment: 1,
-          only_fans_can_comment: 0,
-        },
-      ],
+
+    // thumb_media_id is REQUIRED by WeChat MP API.
+    // Try to use provided cover, or extract first image from content, or use default.
+    let thumbMediaId = "";
+    const coverUrl = cover || this.extractFirstImage(content) || this.defaultCoverUrl();
+
+    if (coverUrl) {
+      try {
+        // Download image and upload as permanent material
+        console.log("[WeChat] Downloading cover from:", coverUrl);
+        const imageRes = await fetch(coverUrl);
+        console.log("[WeChat] Download status:", imageRes.status, imageRes.statusText);
+        if (imageRes.ok) {
+          const imageBlob = await imageRes.blob();
+          console.log("[WeChat] Image size:", imageBlob.size, "type:", imageBlob.type);
+          const formData = new FormData();
+          formData.append("media", imageBlob, "cover.jpg");
+
+          // Use material/add_material for permanent image (required by draft/add)
+          const uploadRes = await fetchWithTimeout(
+            `https://api.weixin.qq.com/cgi-bin/material/add_material?access_token=${token}&type=image`,
+            { method: "POST", body: formData, timeout: 60000 }
+          );
+          const uploadData = await uploadRes.json();
+          console.log("[WeChat] Upload response:", JSON.stringify(uploadData));
+          if (uploadData.media_id) {
+            thumbMediaId = uploadData.media_id;
+          }
+        }
+      } catch (e) {
+        console.error("[WeChat] Cover upload error:", e);
+      }
+    }
+
+    if (!thumbMediaId) {
+      throw new Error(
+        "微信公众号发布需要封面图。请在内容中添加图片，或在分发时提供封面图 URL。"
+      );
+    }
+
+    const article = {
+      title,
+      content: this.htmlContent(content),
+      thumb_media_id: thumbMediaId,
+      author: "OmniOps",
+      digest: content.replace(/<[^>]+>/g, "").substring(0, 100),
+      show_cover_pic: 1,
+      need_open_comment: 1,
+      only_fans_can_comment: 0,
     };
-    const res = await fetch(
+
+    const res = await fetchWithTimeout(
       `${this.baseUrl}/draft/add?access_token=${token}`,
-      { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body) }
+      { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ articles: [article] }), timeout: 30000 }
     );
     const data = await res.json();
     if (data.media_id) return { mediaId: data.media_id };
     throw new Error(`创建草稿失败: ${data.errmsg}`);
   }
 
+  /** Extract first image URL from markdown content */
+  private extractFirstImage(md: string): string | undefined {
+    const match = md.match(/!\[.*?\]\((https?:\/\/[^\s)]+)\)/);
+    return match?.[1];
+  }
+
+  /** Default cover image URL */
+  private defaultCoverUrl(): string {
+    return "https://mmbiz.qpic.cn/mmbiz_jpg/B3R0OuMlHjbFn0ShMo9bicJXqhI7IQzXqYM7A8CPibmiaLDjjTdTZkl5XHABtpdbOyAezIr4EPTQrhkfQJ249dEFJqUhGv89TqwWZTE1uaUKRI/640?wx_fmt=jpeg";
+  }
+
   /** 发布草稿（从草稿箱发布） */
   async publishDraft(mediaId: string): Promise<{ msgId: string }> {
     const token = await this.getAccessToken();
-    const res = await fetch(
+    const res = await fetchWithTimeout(
       `${this.baseUrl}/freepublish/submit?access_token=${token}`,
-      { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ media_id: mediaId }) }
+      { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ media_id: mediaId }), timeout: 30000 }
     );
     const data = await res.json();
     if (data.errcode === 0) return { msgId: data.msg_id || mediaId };
@@ -79,10 +141,24 @@ class WeChatAPI {
     title: string,
     content: string,
     cover?: string
-  ): Promise<{ mediaId: string; msgId: string; url: string }> {
+  ): Promise<{ mediaId: string; msgId: string; url: string; draftOnly?: boolean }> {
     const { mediaId } = await this.createDraft(title, content, cover);
-    const { msgId } = await this.publishDraft(mediaId);
-    return { mediaId, msgId, url: `https://mp.weixin.qq.com/s/${mediaId}` };
+    try {
+      const { msgId } = await this.publishDraft(mediaId);
+      return { mediaId, msgId, url: `https://mp.weixin.qq.com/s/${mediaId}` };
+    } catch (error) {
+      const msg = error instanceof Error ? error.message : "";
+      // 订阅号或权限不足时，草稿已创建成功但无法自动发布
+      if (msg.includes("unauthorized") || msg.includes("没有权限") || msg.includes("not allow")) {
+        return {
+          mediaId,
+          msgId: mediaId,
+          url: `https://mp.weixin.qq.com/s/${mediaId}`,
+          draftOnly: true,
+        };
+      }
+      throw error;
+    }
   }
 
   /** 上传图片素材 */
